@@ -16,14 +16,13 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.util.DisplayMetrics;
+import android.util.Log;
 
 import org.json.JSONException;
 import org.json.JSONObject;
 import org.webrtc.AudioSource;
 import org.webrtc.AudioTrack;
 import org.webrtc.DataChannel;
-import org.webrtc.DefaultVideoDecoderFactory;
-import org.webrtc.DefaultVideoEncoderFactory;
 import org.webrtc.EglBase;
 import org.webrtc.IceCandidate;
 import org.webrtc.MediaConstraints;
@@ -35,6 +34,8 @@ import org.webrtc.RtpSender;
 import org.webrtc.ScreenCapturerAndroid;
 import org.webrtc.SdpObserver;
 import org.webrtc.SessionDescription;
+import org.webrtc.SoftwareVideoDecoderFactory;
+import org.webrtc.SoftwareVideoEncoderFactory;
 import org.webrtc.SurfaceTextureHelper;
 import org.webrtc.VideoSource;
 import org.webrtc.VideoTrack;
@@ -56,7 +57,10 @@ public final class CaptureService extends Service {
     private static final String STOP = "br.com.cineminhadamorena.STOP";
     private static final String CHANNEL = "active_session";
     private static final int NOTIFICATION_ID = 1;
-    private static final int MAX_DIMENSION = 1280;
+    private static final String TAG = "Cineminha";
+    private static final int MAX_DIMENSION = 960;
+    private static final int CAPTURE_FPS = 24;
+    private static final int MAX_VIDEO_BITRATE = 1_500_000;
 
     record SessionState(boolean active, boolean failure, String invitation, String message) {}
     static SessionState state = new SessionState(false, false, null, "Pronto para criar uma sessão privada.");
@@ -80,6 +84,8 @@ public final class CaptureService extends Service {
     private WebSocket socket;
     private boolean registered;
     private Connection viewer;
+    private int captureWidth;
+    private int captureHeight;
 
     private final Runnable heartbeat = new Runnable() {
         @Override
@@ -120,7 +126,7 @@ public final class CaptureService extends Service {
             connectSignaling();
             main.postDelayed(heartbeat, 5000);
         } catch (RuntimeException | LinkageError failure) {
-            android.util.Log.e("Cineminha", "Could not initialize screen sharing", failure);
+            Log.e(TAG, "Could not initialize screen sharing", failure);
             fail("Não foi possível iniciar a captura. Abra o app e tente novamente.");
         }
         return START_NOT_STICKY;
@@ -161,8 +167,8 @@ public final class CaptureService extends Service {
         audioModule.setAudioRecordEnabled(false);
         factory = PeerConnectionFactory.builder()
                 .setAudioDeviceModule(audioModule)
-                .setVideoEncoderFactory(new DefaultVideoEncoderFactory(egl.getEglBaseContext(), true, true))
-                .setVideoDecoderFactory(new DefaultVideoDecoderFactory(egl.getEglBaseContext()))
+                .setVideoEncoderFactory(new SoftwareVideoEncoderFactory())
+                .setVideoDecoderFactory(new SoftwareVideoDecoderFactory())
                 .createPeerConnectionFactory();
         texture = SurfaceTextureHelper.create("CineminhaCapture", egl.getEglBaseContext());
         videoSource = factory.createVideoSource(true);
@@ -180,8 +186,10 @@ public final class CaptureService extends Service {
         capturer.initialize(texture, this, videoSource.getCapturerObserver());
         DisplayMetrics display = getResources().getDisplayMetrics();
         int[] size = captureSize(display.widthPixels, display.heightPixels);
-        capturer.startCapture(size[0], size[1], 30);
-        videoSource.adaptOutputFormat(size[0], size[1], 30);
+        captureWidth = size[0];
+        captureHeight = size[1];
+        capturer.startCapture(captureWidth, captureHeight, CAPTURE_FPS);
+        videoSource.adaptOutputFormat(captureWidth, captureHeight, CAPTURE_FPS);
         videoTrack = factory.createVideoTrack("screen", videoSource);
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             playbackAudio = PlaybackAudio.open(capturer.getMediaProjection());
@@ -209,8 +217,16 @@ public final class CaptureService extends Service {
     private void resize(int width, int height) {
         if (stopping || capturer == null || width <= 0 || height <= 0) return;
         int[] size = captureSize(width, height);
-        capturer.changeCaptureFormat(size[0], size[1], 30);
-        videoSource.adaptOutputFormat(size[0], size[1], 30);
+        if (size[0] == captureWidth && size[1] == captureHeight) return;
+        try {
+            capturer.changeCaptureFormat(size[0], size[1], CAPTURE_FPS);
+            videoSource.adaptOutputFormat(size[0], size[1], CAPTURE_FPS);
+            captureWidth = size[0];
+            captureHeight = size[1];
+        } catch (RuntimeException failure) {
+            Log.e(TAG, "Could not resize screen capture", failure);
+            fail("A captura foi interrompida ao mudar a tela. Inicie outra sessão.");
+        }
     }
 
     private int[] captureSize(int width, int height) {
@@ -236,7 +252,10 @@ public final class CaptureService extends Service {
                     try {
                         handleSignal(new JSONObject(text));
                     } catch (JSONException malformed) {
-                        android.util.Log.d("Cineminha", "Ignoring invalid signaling message");
+                        Log.d(TAG, "Ignoring invalid signaling message");
+                    } catch (RuntimeException failure) {
+                        Log.e(TAG, "Could not negotiate screen sharing", failure);
+                        fail("A conexão de vídeo foi interrompida. Inicie outra sessão.");
                     }
                 });
             }
@@ -323,12 +342,13 @@ public final class CaptureService extends Service {
             badViewer(next);
             return;
         }
+        next.peer.setAudioPlayout(false);
         RtpSender sender = next.peer.addTrack(videoTrack, List.of("cineminha"));
         if (sender != null) {
             RtpParameters parameters = sender.getParameters();
             for (RtpParameters.Encoding encoding : parameters.encodings) {
-                encoding.maxBitrateBps = 2_500_000;
-                encoding.maxFramerate = 30;
+                encoding.maxBitrateBps = MAX_VIDEO_BITRATE;
+                encoding.maxFramerate = CAPTURE_FPS;
             }
             sender.setParameters(parameters);
         }

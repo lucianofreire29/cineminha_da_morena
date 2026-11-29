@@ -48,9 +48,10 @@ function showState(state, status, title, detail) {
   ui.status.textContent = status;
   ui.title.textContent = title;
   ui.detail.textContent = detail;
+  ui.screen.dataset.state = state;
   ui.liveTag.hidden = !live;
   ui.placeholder.hidden = live;
-  ui.video.hidden = !live;
+  ui.video.hidden = !ui.video.srcObject;
   ui.sound.disabled = !live;
   ui.fullscreen.disabled = !live;
 }
@@ -75,7 +76,10 @@ function clearConnection(current) {
     current.connection.pc.close();
   }
   current.connection = null;
+  ui.video.onloadeddata = null;
+  ui.video.onplaying = null;
   ui.video.srcObject = null;
+  ui.video.hidden = true;
 }
 
 function retryOffer(current, detail = 'Peça para a outra pessoa iniciar a transmissão no Android.') {
@@ -108,9 +112,21 @@ async function offer(current) {
     if (!active()) return;
     if (pc.connectionState === 'connected') {
       clearTimeout(current.retry);
-      current.retry = null;
+      const showFirstFrame = () => {
+        if (!active() || pc.connectionState !== 'connected' || !ui.video.videoWidth) return;
+        clearTimeout(current.retry);
+        current.retry = null;
+        showState('live', 'Transmissão ao vivo', '', '');
+      };
+      current.retry = setTimeout(() => {
+        retryOffer(current, 'O vídeo não chegou. Estamos tentando reconectar.');
+      }, 15000);
+      ui.video.onloadeddata = showFirstFrame;
+      ui.video.onplaying = showFirstFrame;
       ui.video.srcObject = stream;
-      showState('live', 'Transmissão ao vivo', '', '');
+      showState('waiting', 'Aguardando imagem', 'Conectando à sessão',
+        'Aguardando o primeiro quadro do vídeo.');
+      if (ui.video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) showFirstFrame();
       ui.video.play().catch(() => {
         ui.video.muted = true;
         updateSound();
