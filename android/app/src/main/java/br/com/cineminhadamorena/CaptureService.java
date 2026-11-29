@@ -1,0 +1,521 @@
+package br.com.cineminhadamorena;
+
+import android.Manifest;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ServiceInfo;
+import android.content.res.Configuration;
+import android.media.projection.MediaProjection;
+import android.os.Build;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.util.DisplayMetrics;
+
+import org.json.JSONException;
+import org.json.JSONObject;
+import org.webrtc.AudioSource;
+import org.webrtc.AudioTrack;
+import org.webrtc.DataChannel;
+import org.webrtc.DefaultVideoDecoderFactory;
+import org.webrtc.DefaultVideoEncoderFactory;
+import org.webrtc.EglBase;
+import org.webrtc.IceCandidate;
+import org.webrtc.MediaConstraints;
+import org.webrtc.MediaStream;
+import org.webrtc.PeerConnection;
+import org.webrtc.PeerConnectionFactory;
+import org.webrtc.RtpParameters;
+import org.webrtc.RtpSender;
+import org.webrtc.ScreenCapturerAndroid;
+import org.webrtc.SdpObserver;
+import org.webrtc.SessionDescription;
+import org.webrtc.SurfaceTextureHelper;
+import org.webrtc.VideoSource;
+import org.webrtc.VideoTrack;
+import org.webrtc.audio.JavaAudioDeviceModule;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
+import okhttp3.HttpUrl;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.Response;
+import okhttp3.WebSocket;
+import okhttp3.WebSocketListener;
+
+public final class CaptureService extends Service {
+    static final String EXTRA_PROJECTION = "capturePermission";
+    private static final String STOP = "br.com.cineminhadamorena.STOP";
+    private static final String CHANNEL = "active_session";
+    private static final int NOTIFICATION_ID = 1;
+    private static final int MAX_DIMENSION = 1280;
+
+    record SessionState(boolean active, boolean failure, String invitation, String message) {}
+    static SessionState state = new SessionState(false, false, null, "Pronto para criar uma sessão privada.");
+    static Runnable listener;
+
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private Room room;
+    private boolean stopping;
+    private String error;
+    private EglBase egl;
+    private SurfaceTextureHelper texture;
+    private ScreenCapturerAndroid capturer;
+    private VideoSource videoSource;
+    private VideoTrack videoTrack;
+    private AudioSource audioSource;
+    private AudioTrack audioTrack;
+    private JavaAudioDeviceModule audioModule;
+    private volatile PlaybackAudio playbackAudio;
+    private PeerConnectionFactory factory;
+    private OkHttpClient http;
+    private WebSocket socket;
+    private boolean registered;
+    private Connection viewer;
+
+    private final Runnable heartbeat = new Runnable() {
+        @Override
+        public void run() {
+            if (stopping) return;
+            signal("HEARTBEAT", null);
+            main.postDelayed(this, 5000);
+        }
+    };
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent == null || STOP.equals(intent.getAction())) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (room != null) return START_NOT_STICKY;
+
+        Intent grant = Build.VERSION.SDK_INT >= 33
+                ? intent.getParcelableExtra(EXTRA_PROJECTION, Intent.class)
+                : intent.getParcelableExtra(EXTRA_PROJECTION);
+        if (grant == null) {
+            fail("Solicite novamente a permissão de compartilhamento.");
+            return START_NOT_STICKY;
+        }
+
+        try {
+            startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+            room = new Room();
+            publish(true, null, "Preparando sua sessão…");
+            startCapture(grant);
+            http = new OkHttpClient.Builder().pingInterval(20, TimeUnit.SECONDS).build();
+            connectSignaling();
+            main.postDelayed(heartbeat, 5000);
+        } catch (RuntimeException | LinkageError failure) {
+            android.util.Log.e("Cineminha", "Could not initialize screen sharing", failure);
+            fail("Não foi possível iniciar a captura. Abra o app e tente novamente.");
+        }
+        return START_NOT_STICKY;
+    }
+
+    private Notification notification() {
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        manager.createNotificationChannel(new NotificationChannel(CHANNEL, "Transmissão", NotificationManager.IMPORTANCE_LOW));
+        int pendingFlags = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
+        PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), pendingFlags);
+        PendingIntent stop = PendingIntent.getService(this, 1,
+                new Intent(this, CaptureService.class).setAction(STOP), pendingFlags);
+        return new Notification.Builder(this, CHANNEL)
+                .setSmallIcon(android.R.drawable.ic_menu_camera)
+                .setContentTitle("Cineminha da Morena")
+                .setContentText("Compartilhamento de tela ativo")
+                .setContentIntent(open)
+                .addAction(new Notification.Action.Builder(null, "Encerrar", stop).build())
+                .setOngoing(true)
+                .build();
+    }
+
+    private void startCapture(Intent grant) {
+        PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(this)
+                .createInitializationOptions());
+        egl = EglBase.create();
+        audioModule = JavaAudioDeviceModule.builder(this)
+                .setInputSampleRate(PlaybackAudio.SAMPLE_RATE)
+                .setUseStereoInput(true)
+                .setUseHardwareAcousticEchoCanceler(false)
+                .setUseHardwareNoiseSuppressor(false)
+                .setAudioBufferCallback((buffer, encoding, channels, rate, bytes, timestamp) -> {
+                    PlaybackAudio source = playbackAudio;
+                    return source == null ? timestamp : source.fill(buffer, encoding, channels, rate, bytes, timestamp);
+                })
+                .createAudioDeviceModule();
+        // The WebRTC audio source receives PCM from playback capture, without starting the microphone.
+        audioModule.setAudioRecordEnabled(false);
+        factory = PeerConnectionFactory.builder()
+                .setAudioDeviceModule(audioModule)
+                .setVideoEncoderFactory(new DefaultVideoEncoderFactory(egl.getEglBaseContext(), true, true))
+                .setVideoDecoderFactory(new DefaultVideoDecoderFactory(egl.getEglBaseContext()))
+                .createPeerConnectionFactory();
+        texture = SurfaceTextureHelper.create("CineminhaCapture", egl.getEglBaseContext());
+        videoSource = factory.createVideoSource(true);
+        capturer = new ScreenCapturerAndroid(grant, new MediaProjection.Callback() {
+            @Override
+            public void onStop() {
+                main.post(() -> stopSelf());
+            }
+
+            @Override
+            public void onCapturedContentResize(int width, int height) {
+                main.post(() -> resize(width, height));
+            }
+        });
+        capturer.initialize(texture, this, videoSource.getCapturerObserver());
+        DisplayMetrics display = getResources().getDisplayMetrics();
+        int[] size = captureSize(display.widthPixels, display.heightPixels);
+        capturer.startCapture(size[0], size[1], 30);
+        videoSource.adaptOutputFormat(size[0], size[1], 30);
+        videoTrack = factory.createVideoTrack("screen", videoSource);
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            playbackAudio = PlaybackAudio.open(capturer.getMediaProjection());
+            if (playbackAudio != null) {
+                MediaConstraints constraints = new MediaConstraints();
+                for (String feature : List.of("googEchoCancellation", "googAutoGainControl",
+                        "googNoiseSuppression", "googHighpassFilter")) {
+                    constraints.optional.add(new MediaConstraints.KeyValuePair(feature, "false"));
+                }
+                audioSource = factory.createAudioSource(constraints);
+                audioTrack = factory.createAudioTrack("playback", audioSource);
+            }
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration configuration) {
+        super.onConfigurationChanged(configuration);
+        if (Build.VERSION.SDK_INT < 34) {
+            DisplayMetrics display = getResources().getDisplayMetrics();
+            resize(display.widthPixels, display.heightPixels);
+        }
+    }
+
+    private void resize(int width, int height) {
+        if (stopping || capturer == null || width <= 0 || height <= 0) return;
+        int[] size = captureSize(width, height);
+        capturer.changeCaptureFormat(size[0], size[1], 30);
+        videoSource.adaptOutputFormat(size[0], size[1], 30);
+    }
+
+    private int[] captureSize(int width, int height) {
+        double scale = Math.min(1.0, (double) MAX_DIMENSION / Math.max(width, height));
+        return new int[]{Math.max(2, (int) (width * scale) & ~1),
+                         Math.max(2, (int) (height * scale) & ~1)};
+    }
+
+    private void connectSignaling() {
+        if (stopping || socket != null) return;
+        HttpUrl url = new HttpUrl.Builder().scheme("https").host("0.peerjs.com")
+                .addPathSegment("peerjs")
+                .addQueryParameter("key", "peerjs")
+                .addQueryParameter("id", room.host)
+                .addQueryParameter("token", room.socketToken)
+                .addQueryParameter("version", "1.5.5")
+                .build();
+        socket = http.newWebSocket(new Request.Builder().url(url).build(), new WebSocketListener() {
+            @Override
+            public void onMessage(WebSocket origin, String text) {
+                main.post(() -> {
+                    if (origin != socket || stopping) return;
+                    try {
+                        handleSignal(new JSONObject(text));
+                    } catch (JSONException malformed) {
+                        android.util.Log.d("Cineminha", "Ignoring invalid signaling message");
+                    }
+                });
+            }
+
+            @Override
+            public void onClosed(WebSocket origin, int code, String reason) {
+                main.post(() -> reconnect(origin));
+            }
+
+            @Override
+            public void onClosing(WebSocket origin, int code, String reason) {
+                origin.close(1000, null);
+            }
+
+            @Override
+            public void onFailure(WebSocket origin, Throwable failure, Response response) {
+                main.post(() -> reconnect(origin));
+            }
+        });
+        WebSocket opening = socket;
+        main.postDelayed(() -> {
+            if (opening == socket && !registered) reconnect(opening);
+        }, 12000);
+    }
+
+    private void reconnect(WebSocket origin) {
+        if (stopping || origin != socket) return;
+        socket = null;
+        registered = false;
+        origin.cancel();
+        closeViewer();
+        publish(true, room.invitation(), "Reconectando ao servidor…");
+        main.postDelayed(this::connectSignaling, 3000);
+    }
+
+    private void handleSignal(JSONObject message) throws JSONException {
+        String type = message.optString("type");
+        if ("OPEN".equals(type)) {
+            registered = true;
+            waiting();
+            return;
+        }
+        if ("ERROR".equals(type) || "ID-TAKEN".equals(type)) {
+            reconnect(socket);
+            return;
+        }
+        if (!registered || !room.viewer.equals(message.optString("src"))) return;
+        JSONObject payload = message.optJSONObject("payload");
+        if ("LEAVE".equals(type)) {
+            if (payload == null || viewer == null || viewer.id.equals(payload.optString("connectionId"))) {
+                closeViewer();
+                waiting();
+            }
+            return;
+        }
+        if (payload == null) return;
+        String id = payload.optString("connectionId");
+        if ("OFFER".equals(type) && id.matches("mc-[0-9a-f]{32}")) {
+            JSONObject sdp = payload.getJSONObject("sdp");
+            if ("offer".equals(sdp.optString("type"))) openViewer(id, sdp.getString("sdp"));
+        } else if ("CANDIDATE".equals(type) && viewer != null && viewer.id.equals(id)) {
+            JSONObject data = payload.getJSONObject("candidate");
+            IceCandidate candidate = new IceCandidate(data.optString("sdpMid", null),
+                    data.getInt("sdpMLineIndex"), data.getString("candidate"));
+            if (viewer.remoteSet) viewer.peer.addIceCandidate(candidate);
+            else if (viewer.pending.size() < 128) viewer.pending.add(candidate);
+        }
+    }
+
+    private void openViewer(String id, String offer) {
+        closeViewer();
+        Connection next = new Connection(id);
+        viewer = next;
+        PeerConnection.RTCConfiguration settings = new PeerConnection.RTCConfiguration(List.of(
+                PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
+                PeerConnection.IceServer.builder(List.of("turn:eu-0.turn.peerjs.com:3478",
+                                "turn:us-0.turn.peerjs.com:3478", "turn:us-0.turn.peerjs.com:3478?transport=tcp"))
+                        .setUsername("peerjs").setPassword("peerjsp").createIceServer()
+        ));
+        settings.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN;
+        settings.bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE;
+        next.peer = factory.createPeerConnection(settings, next);
+        if (next.peer == null) {
+            badViewer(next);
+            return;
+        }
+        RtpSender sender = next.peer.addTrack(videoTrack, List.of("cineminha"));
+        if (sender != null) {
+            RtpParameters parameters = sender.getParameters();
+            for (RtpParameters.Encoding encoding : parameters.encodings) {
+                encoding.maxBitrateBps = 2_500_000;
+                encoding.maxFramerate = 30;
+            }
+            sender.setParameters(parameters);
+        }
+        if (audioTrack != null) next.peer.addTrack(audioTrack, List.of("cineminha"));
+        publish(true, room.invitation(), "Conectando à pessoa convidada…");
+        next.peer.setRemoteDescription(new DescriptionCallback(next) {
+            @Override
+            public void onSetSuccess() {
+                main.post(() -> {
+                    if (viewer != next) return;
+                    next.remoteSet = true;
+                    for (IceCandidate candidate : next.pending) next.peer.addIceCandidate(candidate);
+                    next.pending.clear();
+                    next.peer.createAnswer(new DescriptionCallback(next) {
+                        @Override
+                        public void onCreateSuccess(SessionDescription answer) {
+                            main.post(() -> setAnswer(next, answer));
+                        }
+                    }, new MediaConstraints());
+                });
+            }
+        }, new SessionDescription(SessionDescription.Type.OFFER, offer));
+        main.postDelayed(() -> {
+            if (viewer == next && next.peer.connectionState() != PeerConnection.PeerConnectionState.CONNECTED) {
+                badViewer(next);
+            }
+        }, 27000);
+    }
+
+    private void setAnswer(Connection next, SessionDescription answer) {
+        if (viewer != next) return;
+        next.peer.setLocalDescription(new DescriptionCallback(next) {
+            @Override
+            public void onSetSuccess() {
+                main.post(() -> {
+                    if (viewer != next) return;
+                    JSONObject sdp = json("type", "answer", "sdp", answer.description);
+                    signal("ANSWER", json("type", "media", "connectionId", next.id, "sdp", sdp));
+                });
+            }
+        }, answer);
+    }
+
+    private void waiting() {
+        String message = audioTrack == null
+                ? "Sala pronta, sem áudio. Envie o convite para assistir."
+                : "Sala pronta. Envie o convite para assistir.";
+        publish(true, room.invitation(), message);
+    }
+
+    private void badViewer(Connection connection) {
+        if (viewer != connection) return;
+        signal("LEAVE", json("type", "media", "connectionId", connection.id));
+        closeViewer();
+        waiting();
+    }
+
+    private void closeViewer() {
+        Connection old = viewer;
+        viewer = null;
+        if (old != null && old.peer != null) old.peer.dispose();
+    }
+
+    private void signal(String type, JSONObject payload) {
+        if (socket == null) return;
+        JSONObject message = payload == null
+                ? json("type", type)
+                : json("type", type, "dst", room.viewer, "payload", payload);
+        socket.send(message.toString());
+    }
+
+    private static JSONObject json(Object... pairs) {
+        JSONObject result = new JSONObject();
+        try {
+            for (int i = 0; i < pairs.length; i += 2) {
+                result.put((String) pairs[i], pairs[i + 1]);
+            }
+            return result;
+        } catch (JSONException impossible) {
+            throw new IllegalArgumentException(impossible);
+        }
+    }
+
+    private void publish(boolean active, String invitation, String message) {
+        state = new SessionState(active, error != null, invitation, message);
+        if (listener != null) listener.run();
+    }
+
+    private void fail(String message) {
+        error = message;
+        publish(false, null, message);
+        stopSelf();
+    }
+
+    @Override
+    public void onDestroy() {
+        stopping = true;
+        main.removeCallbacksAndMessages(null);
+        if (viewer != null) signal("LEAVE", json("type", "media", "connectionId", viewer.id));
+        if (socket != null) {
+            socket.close(1000, "session ended");
+            socket = null;
+        }
+        closeViewer();
+        if (capturer != null) {
+            try {
+                capturer.stopCapture();
+            } catch (RuntimeException ignored) {
+                // Projection may already have been revoked by Android.
+            }
+            capturer.dispose();
+        }
+        if (videoTrack != null) videoTrack.dispose();
+        if (audioTrack != null) audioTrack.dispose();
+        if (videoSource != null) videoSource.dispose();
+        if (audioSource != null) audioSource.dispose();
+        if (texture != null) texture.dispose();
+        if (factory != null) factory.dispose();
+        if (audioModule != null) audioModule.release();
+        if (playbackAudio != null) playbackAudio.close();
+        if (egl != null) egl.release();
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        publish(false, null, error == null ? "Sessão encerrada. Você pode iniciar outra." : error);
+        super.onDestroy();
+    }
+
+    private class DescriptionCallback implements SdpObserver {
+        private final Connection connection;
+
+        DescriptionCallback(Connection connection) {
+            this.connection = connection;
+        }
+
+        @Override public void onCreateSuccess(SessionDescription value) {}
+        @Override public void onSetSuccess() {}
+        @Override public void onCreateFailure(String message) { main.post(() -> badViewer(connection)); }
+        @Override public void onSetFailure(String message) { main.post(() -> badViewer(connection)); }
+    }
+
+    private final class Connection implements PeerConnection.Observer {
+        final String id;
+        final List<IceCandidate> pending = new ArrayList<>();
+        PeerConnection peer;
+        boolean remoteSet;
+
+        Connection(String id) {
+            this.id = id;
+        }
+
+        @Override
+        public void onIceCandidate(IceCandidate candidate) {
+            main.post(() -> {
+                if (viewer != this) return;
+                JSONObject data = json("sdpMid", candidate.sdpMid, "sdpMLineIndex", candidate.sdpMLineIndex,
+                        "candidate", candidate.sdp);
+                signal("CANDIDATE", json("type", "media", "connectionId", id, "candidate", data));
+            });
+        }
+
+        @Override
+        public void onConnectionChange(PeerConnection.PeerConnectionState connectionState) {
+            main.post(() -> {
+                if (viewer != this) return;
+                if (connectionState == PeerConnection.PeerConnectionState.CONNECTED) {
+                    publish(true, room.invitation(), audioTrack == null
+                            ? "Transmitindo a tela sem áudio."
+                            : "Transmitindo para a pessoa convidada.");
+                } else if (connectionState == PeerConnection.PeerConnectionState.FAILED) {
+                    badViewer(this);
+                } else if (connectionState == PeerConnection.PeerConnectionState.DISCONNECTED) {
+                    main.postDelayed(() -> {
+                        if (viewer == this && peer.connectionState() == PeerConnection.PeerConnectionState.DISCONNECTED) {
+                            badViewer(this);
+                        }
+                    }, 8000);
+                }
+            });
+        }
+
+        @Override public void onSignalingChange(PeerConnection.SignalingState value) {}
+        @Override public void onIceConnectionChange(PeerConnection.IceConnectionState value) {}
+        @Override public void onIceConnectionReceivingChange(boolean value) {}
+        @Override public void onIceGatheringChange(PeerConnection.IceGatheringState value) {}
+        @Override public void onIceCandidatesRemoved(IceCandidate[] values) {}
+        @Override public void onAddStream(MediaStream stream) {}
+        @Override public void onRemoveStream(MediaStream stream) {}
+        @Override public void onDataChannel(DataChannel channel) {}
+        @Override public void onRenegotiationNeeded() {}
+    }
+}

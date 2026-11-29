@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#100d11">
+  <meta name="referrer" content="no-referrer">
+  <meta name="description" content="Compartilhe a tela do Android e assista junto em uma sala privada.">
+  <title>Cineminha da Morena</title>
+  <link rel="icon" href="icon.png">
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap navbar">
+      <a class="brand" href="./" aria-label="Cineminha da Morena, início">
+        <span class="brand-icon icon" aria-hidden="true">movie</span>
+        <span>Cineminha <em>da Morena</em></span>
+      </a>
+      <span class="privacy"><span class="icon" aria-hidden="true">lock</span> Convite privado</span>
+    </div>
+  </header>
+  <main class="wrap">
+    <section class="intro" aria-labelledby="title">
+      <h1 id="title">Cinema <em>a dois.</em></h1>
+      <p>Compartilhe a tela do seu Android e assistam juntos, de onde estiverem.</p>
+    </section>
+
+    <div class="layout">
+      <section class="screen-card" aria-label="Tela da sessão">
+        <div class="screen" id="screen">
+          <video id="video" playsinline autoplay muted hidden></video>
+          <div id="placeholder" class="placeholder">
+            <div class="play-mark icon" aria-hidden="true">play_arrow</div>
+            <h2 id="screen-title">A tela de vocês</h2>
+            <p id="screen-detail">Abra um convite para assistir à transmissão.</p>
+          </div>
+          <span id="live-tag" class="live-tag" hidden><span></span> Ao vivo</span>
+        </div>
+        <div class="screen-bar">
+          <div class="screen-status" role="status" aria-live="polite"><span id="status-dot" class="status-dot"></span><span id="status">Aguardando convite</span></div>
+          <div class="screen-actions">
+            <button type="button" class="icon-button" id="sound" disabled aria-label="Ativar som" title="Ativar som"><span class="icon" aria-hidden="true">volume_off</span></button>
+            <button type="button" class="icon-button" id="fullscreen" disabled aria-label="Tela cheia" title="Tela cheia"><span class="icon" aria-hidden="true">fullscreen</span></button>
+          </div>
+        </div>
+      </section>
+
+      <aside class="side" aria-label="Controles da sessão">
+        <section class="panel">
+          <span class="panel-icon icon" aria-hidden="true">confirmation_number</span>
+          <h2 id="join-heading">Entrar na sessão</h2>
+          <form id="join-form">
+            <label for="invite">Link do convite</label>
+            <input id="invite" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="512" placeholder="Cole o link que você recebeu" required>
+            <p class="form-error" id="form-error" role="alert" hidden></p>
+            <button class="primary" type="submit"><span class="icon" aria-hidden="true">play_arrow</span> Assistir agora</button>
+          </form>
+          <div id="joined" hidden>
+            <p>Você entrou com um convite privado. A transmissão começa quando o Android estiver pronto.</p>
+            <button type="button" class="secondary" id="leave"><span class="icon" aria-hidden="true">logout</span> Sair da sessão</button>
+          </div>
+        </section>
+        <section class="panel host-panel">
+          <span class="panel-icon icon" aria-hidden="true">android</span>
+          <h2>Quer transmitir?</h2>
+          <p>Instale o app no Android 10 ou superior, inicie a transmissão e compartilhe o convite.</p>
+          <a class="secondary" href="cineminha-da-morena.apk" download><span class="icon" aria-hidden="true">download</span> Baixar para Android</a>
+        </section>
+      </aside>
+    </div>
+    <footer><span class="icon" aria-hidden="true">shield_lock</span> Transmissão criptografada entre os dois aparelhos.</footer>
+  </main>
+</body>
+</html>

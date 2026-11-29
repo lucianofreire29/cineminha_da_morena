@@ -1,0 +1,6 @@
+.gradle/
+local.properties
+android/**/build/
+*.jks
+.DS_Store
+*.idsig
