@@ -15,6 +15,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.util.Log;
 
@@ -153,14 +154,19 @@ public final class CaptureService extends Service {
         PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(this)
                 .createInitializationOptions());
         egl = EglBase.create();
+        // Without a microphone read, WebRTC relies on this callback to pace each 10 ms block.
+        AudioFramePacer audioPacer = new AudioFramePacer(System::nanoTime,
+                nanos -> SystemClock.sleep((nanos + 999_999L) / 1_000_000L));
         audioModule = JavaAudioDeviceModule.builder(this)
                 .setInputSampleRate(PlaybackAudio.SAMPLE_RATE)
                 .setUseStereoInput(true)
                 .setUseHardwareAcousticEchoCanceler(false)
                 .setUseHardwareNoiseSuppressor(false)
                 .setAudioBufferCallback((buffer, encoding, channels, rate, bytes, timestamp) -> {
+                    long frameTime = audioPacer.awaitFrame();
                     PlaybackAudio source = playbackAudio;
-                    return source == null ? timestamp : source.fill(buffer, encoding, channels, rate, bytes, timestamp);
+                    if (source != null) source.fill(buffer, encoding, channels, rate);
+                    return timestamp == 0 ? frameTime : timestamp;
                 })
                 .createAudioDeviceModule();
         // The WebRTC audio source receives PCM from playback capture, without starting the microphone.

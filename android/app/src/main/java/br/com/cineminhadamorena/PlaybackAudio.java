@@ -47,7 +47,7 @@ final class PlaybackAudio {
         return null;
     }
 
-    long fill(ByteBuffer buffer, int encoding, int channels, int rate, int bytes, long timestamp) {
+    void fill(ByteBuffer buffer, int encoding, int channels, int rate) {
         int size = buffer.capacity();
         buffer.clear();
         int copied = 0;
@@ -56,7 +56,6 @@ final class PlaybackAudio {
         }
         for (int i = copied; i < size; i++) buffer.put(i, (byte) 0);
         buffer.rewind();
-        return timestamp;
     }
 
     void close() {
