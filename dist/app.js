@@ -6,6 +6,7 @@ const ui = {
   title: byId('screen-title'), detail: byId('screen-detail'), dot: byId('status-dot'),
   status: byId('status'), liveTag: byId('live-tag'), sound: byId('sound'),
   fullscreen: byId('fullscreen'), quality: byId('quality'),
+  videoDetails: byId('video-details'), videoStats: byId('video-stats'),
 };
 
 const iceServers = [
@@ -53,6 +54,7 @@ function showState(state, status, title, detail) {
   ui.placeholder.hidden = live;
   ui.video.hidden = !ui.video.srcObject;
   ui.quality.hidden = !live || !ui.quality.textContent;
+  ui.videoDetails.hidden = !live || !ui.videoStats.textContent;
   ui.sound.disabled = !live;
   ui.fullscreen.disabled = !live;
 }
@@ -67,6 +69,10 @@ function updateSound() {
 function send(current, type, payload) {
   if (current.socket?.readyState !== WebSocket.OPEN) return;
   current.socket.send(JSON.stringify(payload ? { type, dst: current.host, payload } : { type }));
+}
+
+function hasConnectedMedia(current) {
+  return current.connection?.pc.connectionState === 'connected';
 }
 
 function clearConnection(current) {
@@ -84,6 +90,8 @@ function clearConnection(current) {
   ui.video.hidden = true;
   ui.quality.textContent = '';
   ui.quality.hidden = true;
+  ui.videoStats.textContent = '';
+  ui.videoDetails.hidden = true;
 }
 
 function retryOffer(current, detail = 'Peça para a outra pessoa iniciar a transmissão no Android.') {
@@ -91,6 +99,31 @@ function retryOffer(current, detail = 'Peça para a outra pessoa iniciar a trans
   clearConnection(current);
   showState('waiting', 'Aguardando transmissão', 'Aguardando o Android', detail);
   if (current.registered) current.retry = setTimeout(() => offer(current), 2400);
+}
+
+function videoDetails(reports, inbound, previous) {
+  if (!inbound) return '';
+  const codec = reports.get(inbound.codecId)?.mimeType?.split('/')[1];
+  const pair = reports.get(reports.get(inbound.transportId)?.selectedCandidatePairId);
+  const local = reports.get(pair?.localCandidateId);
+  const remote = reports.get(pair?.remoteCandidateId);
+  const viaRelay = local?.candidateType === 'relay' || remote?.candidateType === 'relay';
+  const route = viaRelay ? 'Via retransmissor' : local && remote ? 'Conexão direta' : '';
+  const roundTrip = pair?.currentRoundTripTime;
+  const elapsed = previous?.id === inbound.id ? inbound.timestamp - previous.timestamp : 0;
+  const details = [codec, route];
+  if (elapsed > 0) {
+    const bytes = inbound.bytesReceived - previous.bytesReceived;
+    if (bytes >= 0) details.push(`${(bytes * 8 / elapsed / 1000).toFixed(2).replace('.', ',')} Mb/s`);
+    const lost = Math.max(0, inbound.packetsLost - previous.packetsLost);
+    const received = inbound.packetsReceived - previous.packetsReceived;
+    if (received >= 0 && received + lost > 0) {
+      details.push(`${(100 * lost / (received + lost)).toFixed(1).replace('.', ',')}% de perda`);
+    }
+  }
+  if (Number.isFinite(roundTrip)) details.push(`${Math.round(roundTrip * 1000)} ms ida e volta`);
+  if (Number.isFinite(inbound.freezeCount)) details.push(`Travadas: ${inbound.freezeCount}`);
+  return details.filter(Boolean).join(' · ');
 }
 
 async function offer(current) {
@@ -116,16 +149,19 @@ async function offer(current) {
 
   async function updateQuality() {
     if (!active() || ui.screen.dataset.state !== 'live') return;
-    const reports = videoInput.receiver.getStats
-      ? await videoInput.receiver.getStats().catch(() => null)
-      : null;
+    const reports = await pc.getStats().catch(() => null);
     if (!active() || ui.screen.dataset.state !== 'live') return;
     const { videoWidth, videoHeight } = ui.video;
     if (!videoWidth || !videoHeight) return;
-    const inbound = reports && Array.from(reports.values()).find(report => report.type === 'inbound-rtp');
-    const fps = Math.round(inbound?.framesPerSecond ?? 0);
-    ui.quality.textContent = `${videoWidth} × ${videoHeight}` + (fps > 0 ? ` · ${fps} fps` : '');
+    const inbound = reports && Array.from(reports.values()).find(report =>
+      report.type === 'inbound-rtp' && (report.kind ?? report.mediaType) === 'video');
+    const fps = inbound?.framesPerSecond;
+    ui.quality.textContent = `${videoWidth} × ${videoHeight}` +
+      (Number.isFinite(fps) ? ` · ${Math.round(fps)} fps` : '');
     ui.quality.hidden = false;
+    ui.videoStats.textContent = videoDetails(reports, inbound, connection.previousVideo);
+    ui.videoDetails.hidden = !ui.videoStats.textContent;
+    connection.previousVideo = inbound;
   }
   pc.onicecandidate = ({ candidate }) => {
     if (!candidate || !active()) return;
@@ -140,6 +176,11 @@ async function offer(current) {
     if (!active()) return;
     if (pc.connectionState === 'connected') {
       clearTimeout(current.retry);
+      if (ui.video.srcObject === stream && ui.screen.dataset.state === 'live') {
+        current.retry = null;
+        showState('live', 'Transmissão ao vivo', '', '');
+        return;
+      }
       const showFirstFrame = () => {
         if (!active() || pc.connectionState !== 'connected' || !ui.video.videoWidth) return;
         clearTimeout(current.retry);
@@ -147,8 +188,8 @@ async function offer(current) {
         showState('live', 'Transmissão ao vivo', '', '');
         if (!connection.qualityInterval) {
           connection.qualityInterval = setInterval(updateQuality, 2000);
+          updateQuality();
         }
-        updateQuality();
       };
       current.retry = setTimeout(() => {
         retryOffer(current, 'O vídeo não chegou. Estamos tentando reconectar.');
@@ -168,7 +209,12 @@ async function offer(current) {
       retryOffer(current, 'A conexão caiu. Estamos tentando reconectar.');
     } else if (pc.connectionState === 'disconnected') {
       clearTimeout(current.retry);
-      showState('waiting', 'Reconectando', 'Reconectando à sessão', 'Aguardando a conexão com o Android.');
+      if (ui.screen.dataset.state === 'live') {
+        ui.dot.dataset.state = 'waiting';
+        ui.status.textContent = 'Conexão instável';
+      } else {
+        showState('waiting', 'Reconectando', 'Reconectando à sessão', 'Aguardando a conexão com o Android.');
+      }
       current.retry = setTimeout(() => retryOffer(current), 7000);
     }
   };
@@ -189,22 +235,27 @@ async function handleSignal(current, data) {
   const { type, src, payload } = JSON.parse(data);
   if (type === 'OPEN') {
     current.registered = true;
-    retryOffer(current, 'A transmissão começa assim que o Android conectar.');
+    if (!hasConnectedMedia(current)) retryOffer(current, 'A transmissão começa assim que o Android conectar.');
     return;
   }
   if (type === 'ID-TAKEN') {
-    showState('waiting', 'Convite em uso', 'A sessão já está aberta',
-      'Feche a outra aba ou aparelho que abriu este convite.');
+    if (!hasConnectedMedia(current)) {
+      showState('waiting', 'Convite em uso', 'A sessão já está aberta',
+        'Feche a outra aba ou aparelho que abriu este convite.');
+    }
     return;
   }
   if (type === 'ERROR') {
-    showState('error', 'Servidor indisponível', 'Conexão indisponível', 'Aguarde enquanto tentamos reconectar.');
+    if (!hasConnectedMedia(current)) {
+      showState('error', 'Servidor indisponível', 'Conexão indisponível', 'Aguarde enquanto tentamos reconectar.');
+    }
     current.socket.close();
     return;
   }
   if (src !== current.host) return;
   if (type === 'LEAVE') {
-    if (!payload?.connectionId || payload.connectionId === current.connection?.id) {
+    const endedConnection = payload?.connectionId;
+    if (endedConnection ? endedConnection === current.connection?.id : !hasConnectedMedia(current)) {
       retryOffer(current, 'A transmissão foi encerrada no Android.');
     }
     return;
@@ -213,7 +264,7 @@ async function handleSignal(current, data) {
   if (!connection || payload?.connectionId !== connection.id) return;
   const { pc } = connection;
   if (type === 'EXPIRE') {
-    retryOffer(current);
+    if (!hasConnectedMedia(current)) retryOffer(current);
   } else if (type === 'ANSWER' && !pc.remoteDescription) {
     showState('waiting', 'Conectando', 'Conectando à sessão', 'O Android está preparando o vídeo.');
     await pc.setRemoteDescription(payload.sdp);
@@ -235,15 +286,17 @@ function openSignaling(current) {
     current.signals = current.signals.then(() => {
       if (session === current) return handleSignal(current, data);
     }).catch(() => {
-      if (session === current) retryOffer(current);
+      if (session === current && !hasConnectedMedia(current)) retryOffer(current);
     });
   };
   current.socket.onclose = () => {
     if (session !== current) return;
     current.registered = false;
-    clearConnection(current);
-    if (ui.status.textContent !== 'Convite em uso') {
-      showState('waiting', 'Reconectando', 'Reconectando à sessão', 'Aguardando o servidor de conexão.');
+    if (!hasConnectedMedia(current)) {
+      clearConnection(current);
+      if (ui.status.textContent !== 'Convite em uso') {
+        showState('waiting', 'Reconectando', 'Reconectando à sessão', 'Aguardando o servidor de conexão.');
+      }
     }
     current.reconnect = setTimeout(() => openSignaling(current), 3500);
   };

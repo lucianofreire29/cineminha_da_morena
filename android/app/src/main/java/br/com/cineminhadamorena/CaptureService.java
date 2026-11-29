@@ -59,11 +59,11 @@ public final class CaptureService extends Service {
     private static final String CHANNEL = "active_session";
     private static final int NOTIFICATION_ID = 1;
     private static final String TAG = "Cineminha";
-    private static final int MAX_LONG_EDGE = 1920;
-    private static final int MAX_SHORT_EDGE = 1080;
-    private static final int CAPTURE_FPS = 30;
-    private static final int START_BITRATE = 1_500_000;
-    private static final int MAX_VIDEO_BITRATE = 6_000_000;
+    private static final int MAX_LONG_EDGE = 1280;
+    private static final int MAX_SHORT_EDGE = 720;
+    private static final int CAPTURE_FPS = 60;
+    private static final int START_BITRATE = 2_800_000;
+    private static final int MAX_VIDEO_BITRATE = 8_000_000;
 
     record SessionState(boolean active, boolean failure, String invitation, String message) {}
     static SessionState state = new SessionState(false, false, null, "Pronto para criar uma sessão privada.");
@@ -179,7 +179,8 @@ public final class CaptureService extends Service {
                 .setVideoDecoderFactory(new SoftwareVideoDecoderFactory())
                 .createPeerConnectionFactory();
         texture = SurfaceTextureHelper.create("CineminhaCapture", egl.getEglBaseContext());
-        videoSource = factory.createVideoSource(true);
+        // The shared content is motion video. WebRTC disables quality scaling in its screen mode.
+        videoSource = factory.createVideoSource(false);
         capturer = new ScreenCapturerAndroid(grant, new MediaProjection.Callback() {
             @Override
             public void onStop() {
@@ -296,8 +297,10 @@ public final class CaptureService extends Service {
         socket = null;
         registered = false;
         origin.cancel();
-        closeViewer();
-        publish(true, room.invitation(), "Reconectando ao servidor…");
+        if (!viewerConnected()) {
+            closeViewer();
+            publish(true, room.invitation(), "Reconectando ao servidor…");
+        }
         main.postDelayed(this::connectSignaling, 3000);
     }
 
@@ -305,7 +308,7 @@ public final class CaptureService extends Service {
         String type = message.optString("type");
         if ("OPEN".equals(type)) {
             registered = true;
-            waiting();
+            if (viewer == null) waiting();
             return;
         }
         if ("ERROR".equals(type) || "ID-TAKEN".equals(type)) {
@@ -315,7 +318,9 @@ public final class CaptureService extends Service {
         if (!registered || !room.viewer.equals(message.optString("src"))) return;
         JSONObject payload = message.optJSONObject("payload");
         if ("LEAVE".equals(type)) {
-            if (payload == null || viewer == null || viewer.id.equals(payload.optString("connectionId"))) {
+            String endedConnection = payload == null ? "" : payload.optString("connectionId");
+            if (viewer != null && (viewer.id.equals(endedConnection)
+                    || (endedConnection.isEmpty() && !viewerConnected()))) {
                 closeViewer();
                 waiting();
             }
@@ -422,6 +427,11 @@ public final class CaptureService extends Service {
         Connection old = viewer;
         viewer = null;
         if (old != null && old.peer != null) old.peer.dispose();
+    }
+
+    private boolean viewerConnected() {
+        return viewer != null && viewer.peer != null
+                && viewer.peer.connectionState() == PeerConnection.PeerConnectionState.CONNECTED;
     }
 
     private void signal(String type, JSONObject payload) {
