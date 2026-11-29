@@ -24,6 +24,7 @@ import org.json.JSONObject;
 import org.webrtc.AudioSource;
 import org.webrtc.AudioTrack;
 import org.webrtc.DataChannel;
+import org.webrtc.DefaultVideoEncoderFactory;
 import org.webrtc.EglBase;
 import org.webrtc.IceCandidate;
 import org.webrtc.MediaConstraints;
@@ -36,7 +37,6 @@ import org.webrtc.ScreenCapturerAndroid;
 import org.webrtc.SdpObserver;
 import org.webrtc.SessionDescription;
 import org.webrtc.SoftwareVideoDecoderFactory;
-import org.webrtc.SoftwareVideoEncoderFactory;
 import org.webrtc.SurfaceTextureHelper;
 import org.webrtc.VideoSource;
 import org.webrtc.VideoTrack;
@@ -59,9 +59,11 @@ public final class CaptureService extends Service {
     private static final String CHANNEL = "active_session";
     private static final int NOTIFICATION_ID = 1;
     private static final String TAG = "Cineminha";
-    private static final int MAX_DIMENSION = 960;
-    private static final int CAPTURE_FPS = 24;
-    private static final int MAX_VIDEO_BITRATE = 1_500_000;
+    private static final int MAX_LONG_EDGE = 1920;
+    private static final int MAX_SHORT_EDGE = 1080;
+    private static final int CAPTURE_FPS = 30;
+    private static final int START_BITRATE = 1_500_000;
+    private static final int MAX_VIDEO_BITRATE = 6_000_000;
 
     record SessionState(boolean active, boolean failure, String invitation, String message) {}
     static SessionState state = new SessionState(false, false, null, "Pronto para criar uma sessão privada.");
@@ -173,7 +175,7 @@ public final class CaptureService extends Service {
         audioModule.setAudioRecordEnabled(false);
         factory = PeerConnectionFactory.builder()
                 .setAudioDeviceModule(audioModule)
-                .setVideoEncoderFactory(new SoftwareVideoEncoderFactory())
+                .setVideoEncoderFactory(new DefaultVideoEncoderFactory(egl.getEglBaseContext(), false, false))
                 .setVideoDecoderFactory(new SoftwareVideoDecoderFactory())
                 .createPeerConnectionFactory();
         texture = SurfaceTextureHelper.create("CineminhaCapture", egl.getEglBaseContext());
@@ -236,7 +238,9 @@ public final class CaptureService extends Service {
     }
 
     private int[] captureSize(int width, int height) {
-        double scale = Math.min(1.0, (double) MAX_DIMENSION / Math.max(width, height));
+        double longEdgeScale = (double) MAX_LONG_EDGE / Math.max(width, height);
+        double shortEdgeScale = (double) MAX_SHORT_EDGE / Math.min(width, height);
+        double scale = Math.min(1.0, Math.min(longEdgeScale, shortEdgeScale));
         return new int[]{Math.max(2, (int) (width * scale) & ~1),
                          Math.max(2, (int) (height * scale) & ~1)};
     }
@@ -349,9 +353,11 @@ public final class CaptureService extends Service {
             return;
         }
         next.peer.setAudioPlayout(false);
+        next.peer.setBitrate(null, START_BITRATE, null);
         RtpSender sender = next.peer.addTrack(videoTrack, List.of("cineminha"));
         if (sender != null) {
             RtpParameters parameters = sender.getParameters();
+            parameters.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE;
             for (RtpParameters.Encoding encoding : parameters.encodings) {
                 encoding.maxBitrateBps = MAX_VIDEO_BITRATE;
                 encoding.maxFramerate = CAPTURE_FPS;

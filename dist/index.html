@@ -8,8 +8,8 @@
   <meta name="description" content="Compartilhe a tela do Android e assista junto em uma sala privada.">
   <title>Cineminha da Morena</title>
   <link rel="icon" href="icon.png">
-  <link rel="stylesheet" href="style.css?v=1.0.1">
-  <script type="module" src="app.js?v=1.0.1"></script>
+  <link rel="stylesheet" href="style.css?v=1.0.3">
+  <script type="module" src="app.js?v=1.0.3"></script>
 </head>
 <body>
   <header class="topbar">
@@ -39,7 +39,10 @@
           <span id="live-tag" class="live-tag" hidden><span></span> Ao vivo</span>
         </div>
         <div class="screen-bar">
-          <div class="screen-status" role="status" aria-live="polite"><span id="status-dot" class="status-dot"></span><span id="status">Aguardando convite</span></div>
+          <div>
+            <div class="screen-status" role="status" aria-live="polite"><span id="status-dot" class="status-dot"></span><span id="status">Aguardando convite</span></div>
+            <div class="screen-quality" id="quality" hidden></div>
+          </div>
           <div class="screen-actions">
             <button type="button" class="icon-button" id="sound" disabled aria-label="Ativar som" title="Ativar som"><span class="icon" aria-hidden="true">volume_off</span></button>
             <button type="button" class="icon-button" id="fullscreen" disabled aria-label="Tela cheia" title="Tela cheia"><span class="icon" aria-hidden="true">fullscreen</span></button>
@@ -66,7 +69,7 @@
           <span class="panel-icon icon" aria-hidden="true">android</span>
           <h2>Quer transmitir?</h2>
           <p>Instale o app no Android 10 ou superior, inicie a transmissão e compartilhe o convite.</p>
-          <a class="secondary" href="cineminha-da-morena.apk?v=1.0.2" download><span class="icon" aria-hidden="true">download</span> Baixar para Android</a>
+          <a class="secondary" href="cineminha-da-morena.apk?v=1.0.3" download><span class="icon" aria-hidden="true">download</span> Baixar para Android</a>
         </section>
       </aside>
     </div>

@@ -5,7 +5,7 @@ const ui = {
   screen: byId('screen'), video: byId('video'), placeholder: byId('placeholder'),
   title: byId('screen-title'), detail: byId('screen-detail'), dot: byId('status-dot'),
   status: byId('status'), liveTag: byId('live-tag'), sound: byId('sound'),
-  fullscreen: byId('fullscreen'),
+  fullscreen: byId('fullscreen'), quality: byId('quality'),
 };
 
 const iceServers = [
@@ -52,6 +52,7 @@ function showState(state, status, title, detail) {
   ui.liveTag.hidden = !live;
   ui.placeholder.hidden = live;
   ui.video.hidden = !ui.video.srcObject;
+  ui.quality.hidden = !live || !ui.quality.textContent;
   ui.sound.disabled = !live;
   ui.fullscreen.disabled = !live;
 }
@@ -72,6 +73,7 @@ function clearConnection(current) {
   clearTimeout(current.retry);
   current.retry = null;
   if (current.connection) {
+    clearInterval(current.connection.qualityInterval);
     current.connection.pc.onconnectionstatechange = null;
     current.connection.pc.close();
   }
@@ -80,6 +82,8 @@ function clearConnection(current) {
   ui.video.onplaying = null;
   ui.video.srcObject = null;
   ui.video.hidden = true;
+  ui.quality.textContent = '';
+  ui.quality.hidden = true;
 }
 
 function retryOffer(current, detail = 'Peça para a outra pessoa iniciar a transmissão no Android.') {
@@ -98,7 +102,31 @@ async function offer(current) {
   const stream = new MediaStream();
   const active = () => session === current && current.connection === connection;
 
-  for (const kind of ['video', 'audio']) pc.addTransceiver(kind, { direction: 'recvonly' });
+  const videoInput = pc.addTransceiver('video', { direction: 'recvonly' });
+  pc.addTransceiver('audio', { direction: 'recvonly' });
+  const codecs = globalThis.RTCRtpReceiver?.getCapabilities?.('video')?.codecs;
+  const isH264 = (codec) => codec.mimeType.toLowerCase() === 'video/h264';
+  if (codecs?.some(isH264)) {
+    try {
+      videoInput.setCodecPreferences?.([...codecs.filter(isH264), ...codecs.filter(codec => !isH264(codec))]);
+    } catch {
+      // The browser can still negotiate with its default capabilities.
+    }
+  }
+
+  async function updateQuality() {
+    if (!active() || ui.screen.dataset.state !== 'live') return;
+    const reports = videoInput.receiver.getStats
+      ? await videoInput.receiver.getStats().catch(() => null)
+      : null;
+    if (!active() || ui.screen.dataset.state !== 'live') return;
+    const { videoWidth, videoHeight } = ui.video;
+    if (!videoWidth || !videoHeight) return;
+    const inbound = reports && Array.from(reports.values()).find(report => report.type === 'inbound-rtp');
+    const fps = Math.round(inbound?.framesPerSecond ?? 0);
+    ui.quality.textContent = `${videoWidth} × ${videoHeight}` + (fps > 0 ? ` · ${fps} fps` : '');
+    ui.quality.hidden = false;
+  }
   pc.onicecandidate = ({ candidate }) => {
     if (!candidate || !active()) return;
     const message = { type: 'media', connectionId: connection.id, candidate: candidate.toJSON() };
@@ -117,6 +145,10 @@ async function offer(current) {
         clearTimeout(current.retry);
         current.retry = null;
         showState('live', 'Transmissão ao vivo', '', '');
+        if (!connection.qualityInterval) {
+          connection.qualityInterval = setInterval(updateQuality, 2000);
+        }
+        updateQuality();
       };
       current.retry = setTimeout(() => {
         retryOffer(current, 'O vídeo não chegou. Estamos tentando reconectar.');
