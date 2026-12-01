@@ -164,6 +164,20 @@ public final class CaptureService extends Service {
                 .setUseStereoInput(true)
                 .setUseHardwareAcousticEchoCanceler(false)
                 .setUseHardwareNoiseSuppressor(false)
+                .setAudioRecordStateCallback(new JavaAudioDeviceModule.AudioRecordStateCallback() {
+                    @Override
+                    public void onWebRtcAudioRecordStart() {
+                        // Keep the capture queue empty until the audio sender is ready.
+                        PlaybackAudio source = playbackAudio;
+                        if (source != null) source.start();
+                    }
+
+                    @Override
+                    public void onWebRtcAudioRecordStop() {
+                        PlaybackAudio source = playbackAudio;
+                        if (source != null) source.stop();
+                    }
+                })
                 .setAudioBufferCallback((buffer, encoding, channels, rate, bytes, timestamp) -> {
                     long frameTime = audioPacer.awaitFrame();
                     PlaybackAudio source = playbackAudio;

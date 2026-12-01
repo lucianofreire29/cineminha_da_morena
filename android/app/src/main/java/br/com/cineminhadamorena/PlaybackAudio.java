@@ -5,12 +5,17 @@ import android.media.AudioFormat;
 import android.media.AudioPlaybackCaptureConfiguration;
 import android.media.AudioRecord;
 import android.media.projection.MediaProjection;
+import android.util.Log;
 
 import java.nio.ByteBuffer;
 
 final class PlaybackAudio {
     static final int SAMPLE_RATE = 48_000;
+    private static final int CHANNELS = 2;
+    private static final int BLOCK_BYTES = SAMPLE_RATE / 100 * CHANNELS * Short.BYTES;
     private final AudioRecord record;
+    private boolean recording;
+    private boolean closed;
 
     private PlaybackAudio(AudioRecord record) {
         this.record = record;
@@ -34,10 +39,9 @@ final class PlaybackAudio {
             record = new AudioRecord.Builder()
                     .setAudioPlaybackCaptureConfig(capture)
                     .setAudioFormat(format)
-                    .setBufferSizeInBytes(Math.max(minimum, 7_680))
+                    .setBufferSizeInBytes(Math.max(minimum, 2 * BLOCK_BYTES))
                     .build();
-            record.startRecording();
-            if (record.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+            if (record.getState() == AudioRecord.STATE_INITIALIZED) {
                 return new PlaybackAudio(record);
             }
         } catch (RuntimeException ignored) {
@@ -47,24 +51,41 @@ final class PlaybackAudio {
         return null;
     }
 
-    void fill(ByteBuffer buffer, int encoding, int channels, int rate) {
+    synchronized void start() {
+        if (closed || recording) return;
+        try {
+            record.startRecording();
+            recording = record.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING;
+        } catch (IllegalStateException | SecurityException failure) {
+            Log.w("Cineminha", "Could not start playback audio capture", failure);
+        }
+    }
+
+    synchronized void fill(ByteBuffer buffer, int encoding, int channels, int rate) {
         int size = buffer.capacity();
         buffer.clear();
         int copied = 0;
-        if (encoding == AudioFormat.ENCODING_PCM_16BIT && channels == 2 && rate == SAMPLE_RATE) {
+        if (recording && encoding == AudioFormat.ENCODING_PCM_16BIT && channels == CHANNELS && rate == SAMPLE_RATE) {
             copied = Math.max(0, record.read(buffer, size, AudioRecord.READ_NON_BLOCKING));
         }
         for (int i = copied; i < size; i++) buffer.put(i, (byte) 0);
         buffer.rewind();
     }
 
-    void close() {
+    synchronized void stop() {
+        if (!recording) return;
+        recording = false;
         try {
             record.stop();
         } catch (IllegalStateException ignored) {
             // Android may already have stopped capture with the projection.
-        } finally {
-            record.release();
         }
+    }
+
+    synchronized void close() {
+        if (closed) return;
+        stop();
+        closed = true;
+        record.release();
     }
 }
