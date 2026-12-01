@@ -31,6 +31,8 @@ import org.webrtc.MediaConstraints;
 import org.webrtc.MediaStream;
 import org.webrtc.PeerConnection;
 import org.webrtc.PeerConnectionFactory;
+import org.webrtc.RTCStats;
+import org.webrtc.RTCStatsReport;
 import org.webrtc.RtpParameters;
 import org.webrtc.RtpSender;
 import org.webrtc.ScreenCapturerAndroid;
@@ -44,6 +46,7 @@ import org.webrtc.audio.JavaAudioDeviceModule;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import okhttp3.HttpUrl;
@@ -64,6 +67,7 @@ public final class CaptureService extends Service {
     private static final int CAPTURE_FPS = 60;
     private static final int START_BITRATE = 2_800_000;
     private static final int MAX_VIDEO_BITRATE = 8_000_000;
+    private static final int VIDEO_SAMPLE_INTERVAL_MS = 2000;
 
     record SessionState(boolean active, boolean failure, String invitation, String message) {}
     static SessionState state = new SessionState(false, false, null, "Pronto para criar uma sessão privada.");
@@ -374,6 +378,7 @@ public final class CaptureService extends Service {
         next.peer.setAudioPlayout(false);
         next.peer.setBitrate(null, START_BITRATE, null);
         RtpSender sender = next.peer.addTrack(videoTrack, List.of("cineminha"));
+        next.videoSender = sender;
         if (sender != null) {
             RtpParameters parameters = sender.getParameters();
             parameters.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE;
@@ -421,6 +426,61 @@ public final class CaptureService extends Service {
                 });
             }
         }, answer);
+    }
+
+    private void sampleVideo(Connection connection) {
+        if (stopping || viewer != connection || !connection.videoStability.canReduce()) return;
+        if (!viewerConnected()) {
+            main.postDelayed(() -> sampleVideo(connection), VIDEO_SAMPLE_INTERVAL_MS);
+            return;
+        }
+        connection.peer.getStats(connection.videoSender,
+                report -> main.post(() -> adjustVideo(connection, report)));
+    }
+
+    private void adjustVideo(Connection connection, RTCStatsReport report) {
+        if (stopping || viewer != connection) return;
+        if (viewerConnected()) {
+            Map<String, RTCStats> stats = report.getStatsMap();
+            for (RTCStats outbound : stats.values()) {
+                Map<String, Object> values = outbound.getMembers();
+                if (!"outbound-rtp".equals(outbound.getType()) || !values.containsKey("framesSent")) continue;
+
+                RTCStats source = stats.get(values.get("mediaSourceId"));
+                double sourceFps = source == null ? Double.NaN : statNumber(source.getMembers().get("framesPerSecond"));
+                double sentFps = measuredFrameRate(outbound, connection.previousOutbound);
+                connection.previousOutbound = outbound;
+                double scale = connection.videoStability.observe(sentFps, sourceFps, values.get("qualityLimitationReason"));
+                if (scale > 0) {
+                    RtpParameters parameters = connection.videoSender.getParameters();
+                    for (RtpParameters.Encoding encoding : parameters.encodings) {
+                        encoding.scaleResolutionDownBy = scale;
+                    }
+                    if (!connection.videoSender.setParameters(parameters)) {
+                        Log.w(TAG, "WebRTC did not accept the lower video resolution");
+                        return;
+                    }
+                }
+                break;
+            }
+        }
+        if (connection.videoStability.canReduce()) {
+            main.postDelayed(() -> sampleVideo(connection), VIDEO_SAMPLE_INTERVAL_MS);
+        }
+    }
+
+    private static double measuredFrameRate(RTCStats current, RTCStats previous) {
+        if (previous != null && current.getId().equals(previous.getId())) {
+            double elapsed = current.getTimestampUs() - previous.getTimestampUs();
+            double frames = statNumber(current.getMembers().get("framesSent"))
+                    - statNumber(previous.getMembers().get("framesSent"));
+            if (elapsed > 0 && frames >= 0) return frames * 1_000_000 / elapsed;
+        }
+        return statNumber(current.getMembers().get("framesPerSecond"));
+    }
+
+    private static double statNumber(Object value) {
+        return value instanceof Number number ? number.doubleValue() : Double.NaN;
     }
 
     private void waiting() {
@@ -527,7 +587,11 @@ public final class CaptureService extends Service {
     private final class Connection implements PeerConnection.Observer {
         final String id;
         final List<IceCandidate> pending = new ArrayList<>();
+        final VideoStability videoStability = new VideoStability(CAPTURE_FPS);
         PeerConnection peer;
+        RtpSender videoSender;
+        RTCStats previousOutbound;
+        boolean videoMonitorStarted;
         boolean remoteSet;
 
         Connection(String id) {
@@ -549,6 +613,10 @@ public final class CaptureService extends Service {
             main.post(() -> {
                 if (viewer != this) return;
                 if (connectionState == PeerConnection.PeerConnectionState.CONNECTED) {
+                    if (videoSender != null && !videoMonitorStarted) {
+                        videoMonitorStarted = true;
+                        main.postDelayed(() -> sampleVideo(this), VIDEO_SAMPLE_INTERVAL_MS);
+                    }
                     publish(true, room.invitation(), audioTrack == null
                             ? "Transmitindo a tela sem áudio."
                             : "Transmitindo para a pessoa convidada.");

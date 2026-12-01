@@ -19,6 +19,7 @@ const iceServers = [
 ];
 
 const roomPattern = /^[a-f0-9]{32}$/;
+const playbackBufferTargetMs = 90;
 let session = null;
 
 function getRoom(text) {
@@ -169,8 +170,17 @@ async function offer(current) {
     if (connection.sent) send(current, 'CANDIDATE', message);
     else connection.outgoing.push(message);
   };
-  pc.ontrack = ({ track }) => {
-    if (active()) stream.addTrack(track);
+  pc.ontrack = ({ track, receiver }) => {
+    if (!active()) return;
+    if (receiver && 'jitterBufferTarget' in receiver) {
+      try {
+        // Use the same target for both tracks to preserve lip sync.
+        receiver.jitterBufferTarget = playbackBufferTargetMs;
+      } catch {
+        // Older implementations can continue with their default buffer.
+      }
+    }
+    stream.addTrack(track);
   };
   pc.onconnectionstatechange = () => {
     if (!active()) return;
