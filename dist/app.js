@@ -19,7 +19,6 @@ const iceServers = [
 ];
 
 const roomPattern = /^[a-f0-9]{32}$/;
-const playbackBufferTargetMs = 90;
 let session = null;
 
 function getRoom(text) {
@@ -127,6 +126,24 @@ function videoDetails(reports, inbound, previous) {
   return details.filter(Boolean).join(' · ');
 }
 
+function playbackFrameRate(connection, fallback) {
+  const quality = ui.video.getVideoPlaybackQuality?.();
+  const frames = quality?.totalVideoFrames - quality?.droppedVideoFrames;
+  if (!Number.isFinite(frames)) return fallback;
+
+  const time = performance.now();
+  const previous = connection.previousPlayback;
+  connection.previousPlayback = { frames, time };
+  if (previous && time > previous.time && frames >= previous.frames) {
+    return (frames - previous.frames) * 1000 / (time - previous.time);
+  }
+  return fallback;
+}
+
+function safeFrameRate(value) {
+  return Number.isFinite(value) && value >= 0 && value <= 240 ? Math.round(value) : null;
+}
+
 async function offer(current) {
   if (session !== current || !current.registered) return;
   clearConnection(current);
@@ -138,6 +155,24 @@ async function offer(current) {
 
   const videoInput = pc.addTransceiver('video', { direction: 'recvonly' });
   pc.addTransceiver('audio', { direction: 'recvonly' });
+  try {
+    const videoStats = pc.createDataChannel?.('cineminha-video-stats', { ordered: false, maxRetransmits: 0 });
+    if (videoStats) videoStats.onmessage = ({ data }) => {
+      if (!active() || typeof data !== 'string' || data.length > 256) return;
+      try {
+        const report = JSON.parse(data);
+        connection.senderVideo = {
+          captureFps: safeFrameRate(report?.captureFps),
+          sentFps: safeFrameRate(report?.sentFps),
+          receivedAt: performance.now(),
+        };
+      } catch {
+        // A diagnostic message must never interrupt playback.
+      }
+    };
+  } catch {
+    // Playback is available even when the browser cannot open a data channel.
+  }
   const codecs = globalThis.RTCRtpReceiver?.getCapabilities?.('video')?.codecs;
   const isH264 = (codec) => codec.mimeType.toLowerCase() === 'video/h264';
   if (codecs?.some(isH264)) {
@@ -156,11 +191,22 @@ async function offer(current) {
     if (!videoWidth || !videoHeight) return;
     const inbound = reports && Array.from(reports.values()).find(report =>
       report.type === 'inbound-rtp' && (report.kind ?? report.mediaType) === 'video');
-    const fps = inbound?.framesPerSecond;
+    const fps = playbackFrameRate(connection, inbound?.framesPerSecond);
     ui.quality.textContent = `${videoWidth} × ${videoHeight}` +
       (Number.isFinite(fps) ? ` · ${Math.round(fps)} fps` : '');
     ui.quality.hidden = false;
-    ui.videoStats.textContent = videoDetails(reports, inbound, connection.previousVideo);
+    const sender = performance.now() - connection.senderVideo?.receivedAt < 6000
+      ? connection.senderVideo : null;
+    const rates = [
+      ['Captura', sender?.captureFps],
+      ['Envio', sender?.sentFps],
+      ['Reprodução', fps],
+    ].filter(([, rate]) => Number.isFinite(rate))
+      .map(([name, rate]) => `${name} ${Math.round(rate)} fps`);
+    ui.videoStats.textContent = [
+      ...rates,
+      videoDetails(reports, inbound, connection.previousVideo),
+    ].filter(Boolean).join(' · ');
     ui.videoDetails.hidden = !ui.videoStats.textContent;
     connection.previousVideo = inbound;
   }
@@ -170,17 +216,8 @@ async function offer(current) {
     if (connection.sent) send(current, 'CANDIDATE', message);
     else connection.outgoing.push(message);
   };
-  pc.ontrack = ({ track, receiver }) => {
-    if (!active()) return;
-    if (receiver && 'jitterBufferTarget' in receiver) {
-      try {
-        // Use the same target for both tracks to preserve lip sync.
-        receiver.jitterBufferTarget = playbackBufferTargetMs;
-      } catch {
-        // Older implementations can continue with their default buffer.
-      }
-    }
-    stream.addTrack(track);
+  pc.ontrack = ({ track }) => {
+    if (active()) stream.addTrack(track);
   };
   pc.onconnectionstatechange = () => {
     if (!active()) return;

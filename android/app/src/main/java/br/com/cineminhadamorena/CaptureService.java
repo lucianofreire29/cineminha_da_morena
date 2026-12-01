@@ -40,14 +40,18 @@ import org.webrtc.SdpObserver;
 import org.webrtc.SessionDescription;
 import org.webrtc.SoftwareVideoDecoderFactory;
 import org.webrtc.SurfaceTextureHelper;
+import org.webrtc.VideoFrame;
 import org.webrtc.VideoSource;
 import org.webrtc.VideoTrack;
 import org.webrtc.audio.JavaAudioDeviceModule;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
@@ -68,12 +72,14 @@ public final class CaptureService extends Service {
     private static final int START_BITRATE = 2_800_000;
     private static final int MAX_VIDEO_BITRATE = 8_000_000;
     private static final int VIDEO_SAMPLE_INTERVAL_MS = 2000;
+    private static final String VIDEO_STATS_CHANNEL = "cineminha-video-stats";
 
     record SessionState(boolean active, boolean failure, String invitation, String message) {}
     static SessionState state = new SessionState(false, false, null, "Pronto para criar uma sessão privada.");
     static Runnable listener;
 
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final AtomicLong capturedFrames = new AtomicLong();
     private Room room;
     private boolean stopping;
     private String error;
@@ -209,7 +215,13 @@ public final class CaptureService extends Service {
             public void onCapturedContentResize(int width, int height) {
                 main.post(() -> resize(width, height));
             }
-        });
+        }) {
+            @Override
+            public void onFrame(VideoFrame frame) {
+                capturedFrames.incrementAndGet();
+                super.onFrame(frame);
+            }
+        };
         capturer.initialize(texture, this, videoSource.getCapturerObserver());
         DisplayMetrics display = getResources().getDisplayMetrics();
         int[] size = captureSize(display.widthPixels, display.heightPixels);
@@ -429,7 +441,7 @@ public final class CaptureService extends Service {
     }
 
     private void sampleVideo(Connection connection) {
-        if (stopping || viewer != connection || !connection.videoStability.canReduce()) return;
+        if (stopping || viewer != connection) return;
         if (!viewerConnected()) {
             main.postDelayed(() -> sampleVideo(connection), VIDEO_SAMPLE_INTERVAL_MS);
             return;
@@ -442,13 +454,14 @@ public final class CaptureService extends Service {
         if (stopping || viewer != connection) return;
         if (viewerConnected()) {
             Map<String, RTCStats> stats = report.getStatsMap();
+            double sentFps = Double.NaN;
             for (RTCStats outbound : stats.values()) {
                 Map<String, Object> values = outbound.getMembers();
                 if (!"outbound-rtp".equals(outbound.getType()) || !values.containsKey("framesSent")) continue;
 
                 RTCStats source = stats.get(values.get("mediaSourceId"));
                 double sourceFps = source == null ? Double.NaN : statNumber(source.getMembers().get("framesPerSecond"));
-                double sentFps = measuredFrameRate(outbound, connection.previousOutbound);
+                sentFps = measuredFrameRate(outbound, connection.previousOutbound);
                 connection.previousOutbound = outbound;
                 double scale = connection.videoStability.observe(sentFps, sourceFps, values.get("qualityLimitationReason"));
                 if (scale > 0) {
@@ -458,15 +471,13 @@ public final class CaptureService extends Service {
                     }
                     if (!connection.videoSender.setParameters(parameters)) {
                         Log.w(TAG, "WebRTC did not accept the lower video resolution");
-                        return;
                     }
                 }
                 break;
             }
+            connection.sendVideoStats(sentFps);
         }
-        if (connection.videoStability.canReduce()) {
-            main.postDelayed(() -> sampleVideo(connection), VIDEO_SAMPLE_INTERVAL_MS);
-        }
+        main.postDelayed(() -> sampleVideo(connection), VIDEO_SAMPLE_INTERVAL_MS);
     }
 
     private static double measuredFrameRate(RTCStats current, RTCStats previous) {
@@ -500,7 +511,12 @@ public final class CaptureService extends Service {
     private void closeViewer() {
         Connection old = viewer;
         viewer = null;
-        if (old != null && old.peer != null) old.peer.dispose();
+        if (old == null) return;
+        if (old.videoStats != null) {
+            old.videoStats.close();
+            old.videoStats.dispose();
+        }
+        if (old.peer != null) old.peer.dispose();
     }
 
     private boolean viewerConnected() {
@@ -591,11 +607,28 @@ public final class CaptureService extends Service {
         PeerConnection peer;
         RtpSender videoSender;
         RTCStats previousOutbound;
+        DataChannel videoStats;
+        long lastCaptureTime = System.nanoTime();
+        long lastFrameCount = capturedFrames.get();
         boolean videoMonitorStarted;
         boolean remoteSet;
 
         Connection(String id) {
             this.id = id;
+        }
+
+        void sendVideoStats(double sentFps) {
+            long now = System.nanoTime();
+            long frames = capturedFrames.get();
+            double captureFps = (frames - lastFrameCount) * 1_000_000_000.0 / (now - lastCaptureTime);
+            lastCaptureTime = now;
+            lastFrameCount = frames;
+
+            if (videoStats == null || videoStats.state() != DataChannel.State.OPEN) return;
+            JSONObject report = json("captureFps", Math.round(captureFps),
+                    "sentFps", Double.isFinite(sentFps) ? Math.round(sentFps) : JSONObject.NULL);
+            ByteBuffer data = ByteBuffer.wrap(report.toString().getBytes(StandardCharsets.UTF_8));
+            videoStats.send(new DataChannel.Buffer(data, false));
         }
 
         @Override
@@ -639,7 +672,17 @@ public final class CaptureService extends Service {
         @Override public void onIceCandidatesRemoved(IceCandidate[] values) {}
         @Override public void onAddStream(MediaStream stream) {}
         @Override public void onRemoveStream(MediaStream stream) {}
-        @Override public void onDataChannel(DataChannel channel) {}
+        @Override
+        public void onDataChannel(DataChannel channel) {
+            main.post(() -> {
+                if (viewer == this && videoStats == null && VIDEO_STATS_CHANNEL.equals(channel.label())) {
+                    videoStats = channel;
+                } else {
+                    channel.close();
+                    channel.dispose();
+                }
+            });
+        }
         @Override public void onRenegotiationNeeded() {}
     }
 }
